@@ -1,43 +1,70 @@
+"""JAX entropy calculations registered by flux-model family and selection.
+
+Models take (state, fluxes) and return a scalar. Local flux payloads include
+radius_index; full entropy additionally requires temperature, A1 and A2.
 """
-Modular entropy model registry for NEOPAX ambipolar root-finding.
 
-Each entropy model should be a callable that takes (state, fluxes, ...), and returns a scalar entropy.
-"""
+from typing import Callable
+import jax.numpy as jnp
 
-from typing import Callable, Any, Dict
-
-ENTROPY_MODEL_REGISTRY: Dict[str, Callable[..., float]] = {}
+ENTROPY_MODEL_REGISTRY: dict[tuple[str, str], Callable] = {}
 
 
-def register_entropy_model(name: str, builder: Callable[..., float]) -> None:
-    ENTROPY_MODEL_REGISTRY[str(name).strip().lower()] = builder
+def _entropy_key(name, selection):
+    selection = str(selection).strip().lower()
+    if selection not in {"proxy", "full"}:
+        raise ValueError("er_ambipolar_entropy must be proxy or full.")
+    return str(name).strip().lower(), selection
 
-def get_entropy_model(name: str) -> Callable[..., float]:
-    key = str(name).strip().lower()
+
+def register_entropy_model(name: str, builder: Callable, selection="proxy") -> None:
+    ENTROPY_MODEL_REGISTRY[_entropy_key(name, selection)] = builder
+
+
+def get_entropy_model(name: str, selection="proxy") -> Callable:
+    key = _entropy_key(name, selection)
     if key not in ENTROPY_MODEL_REGISTRY:
-        raise ValueError(f"Unknown entropy model '{name}'.")
+        raise ValueError(f"Unknown entropy model '{name}' with selection '{key[1]}'.")
     return ENTROPY_MODEL_REGISTRY[key]
 
-# Example: NTX-style entropy (sum of |Gamma|)
-def ntx_database_entropy(state, fluxes, **kwargs):
-    # Assume fluxes is a dict with 'Gamma_total' (shape: [species, ...])
-    # and state has 'species' with 'charge_qp' attribute
-    Gamma = fluxes.get("Gamma_total")
-    if Gamma is None:
-        raise ValueError("Flux model did not return 'Gamma_total'.")
-    # Default: sum over all species and space
-    return float(jnp.sum(jnp.abs(Gamma)))
 
-try:
-    import jax.numpy as jnp
-except ImportError:
-    import numpy as jnp
+def _flux_component(fluxes, name):
+    for key in (f"{name}_total", name):
+        value = fluxes.get(key)
+        if value is not None:
+            return value
+    raise ValueError(f"Flux model did not return '{name}' or '{name}_total'.")
 
-register_entropy_model("ntx_database", ntx_database_entropy)
-register_entropy_model("ntx_exact_lij_runtime", ntx_database_entropy)
-register_entropy_model("ntx_scan_runtime", ntx_database_entropy)
-# Flux-file transport currently uses the same simple ambipolar entropy proxy:
-# sum over absolute species particle fluxes. Registering this alias keeps
-# entropy-model resolution consistent when [neoclassical].flux_model is set
-# to "fluxes_r_file".
-register_entropy_model("fluxes_r_file", ntx_database_entropy)
+
+def proxy_entropy(state, fluxes, **kwargs):
+    """Particle-flux proxy, shared by database and realtime flux families."""
+    return jnp.sum(jnp.abs(_flux_component(fluxes, "Gamma")))
+
+
+ntx_database_entropy = proxy_entropy  # Compatibility with older Python callers.
+
+
+def thermodynamic_entropy_production(gamma, energy_flux, temperature_keV, a1, a2):
+    """Radial transport entropy production divided by k_B, in m^-3 s^-1.
+
+    NEOPAX's Q is the kinetic-energy flux in eV m^-2 s^-1, not the
+    conductive heat flux with enthalpy subtracted. Its conjugate forces are
+    A1 = dln(n)/dr - 3/2 dln(T)/dr - Z Er[kV/m]/T[keV] and A2 = dln(T)/dr.
+    Thus sigma/k_B = -sum(Gamma*A1 + Q/(1000*T[keV])*A2). No absolute value
+    or clipping is applied; negative values remain visible for validation.
+    Parallel work, collisional temperature equilibration and external sources
+    are not included in this radial particle-plus-energy transport metric.
+    """
+    return -jnp.sum(gamma * a1 + energy_flux / (1.0e3 * temperature_keV) * a2)
+
+
+def full_entropy(state, fluxes, **kwargs):
+    """Full radial particle-plus-energy metric from a local flux payload."""
+    return thermodynamic_entropy_production(
+        _flux_component(fluxes, "Gamma"), _flux_component(fluxes, "Q"),
+        fluxes["temperature"], fluxes["A1"], fluxes["A2"])
+
+
+for _family in ("ntx_database", "ntx_exact_lij_runtime", "ntx_scan_runtime", "fluxes_r_file"):
+    register_entropy_model(_family, proxy_entropy, "proxy")
+    register_entropy_model(_family, full_entropy, "full")

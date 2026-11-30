@@ -125,7 +125,7 @@ def _ambipolar_root_diagnostics(path: Path, *, vmec_file_override: Path | None =
         params=params,
         model_name=model_name,
         flux_model=runtime.models.flux,
-        entropy_model=get_entropy_model(entropy_model_name),
+        entropy_model=get_entropy_model(entropy_model_name, amb_cfg.get("er_ambipolar_entropy", "proxy")),
         amb_cfg=amb_cfg,
     )
     return {

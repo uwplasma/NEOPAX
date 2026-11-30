@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import lineax
 from ._constants import elementary_charge, epsilon_0
 from ._species import collisionality
-from ._interpolators import get_Dij
+from ._monenergetic_interpolators import get_Dij
 
 
 @jit

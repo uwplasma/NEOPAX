@@ -758,6 +758,13 @@ def _check_compact_ntx_derivative_pullback_available() -> None:
         ) from exc
 
 
+def _check_ntx_derivative_pullback_for_config(config: dict, mode: str) -> None:
+    """Require the optional prepared derivative API only for an exact-Lij run."""
+    flux_model = str(config.get("neoclassical", {}).get("flux_model", "")).strip().lower()
+    if flux_model == "ntx_exact_lij_runtime" and mode == "compact_vjp":
+        _check_compact_ntx_derivative_pullback_available()
+
+
 def _initial_state_for_parameter_vector(
     parameter_values,
     *,
@@ -880,6 +887,7 @@ def _geometry_context_from_config(config: dict[str, Any], geometry_parameter: st
         mboz=_optional_config_int(geom_cfg.get("mboz", geom_cfg.get("vmec_mboz"))),
         nboz=_optional_config_int(geom_cfg.get("nboz", geom_cfg.get("vmec_nboz"))),
         surface_s=surface_s,
+        vmec_response_mode=geom_cfg.get("vmec_response_mode", "raw_block"),
     )
 
 
@@ -4364,6 +4372,10 @@ def _run_realtime_geometry_optimization_api_smoke(
         "objective_name": str(args.objective),
         "objective_order": list(objective_names),
         "residual_labels": list(result.residual_labels),
+        "vmec_primal_lane": str(config.get("geometry", {}).get("vmec_lane", "forward")),
+        "vmec_pullback_lane": "ad",
+        "vmec_response_mode": geometry_context.vmec_response_mode,
+        "database_interpolation_mode": str(config.get("neoclassical", {}).get("interpolation_mode", "generic")),
         "parameter_order": list(result.parameter_labels),
         "objective_values": objective_values_np,
         "residuals": residuals_np.tolist(),
@@ -4414,7 +4426,8 @@ def _run_realtime_geometry_optimization_api_smoke(
         f"objective={args.objective} "
         f"residual_count={len(result.residual_labels)} "
         f"parameter_count={len(result.parameter_labels)} "
-        f"replay_jacobian_reuse_mode={replay_jacobian_reuse_mode} all_finite={report['all_finite']} "
+        f"replay_jacobian_reuse_mode={replay_jacobian_reuse_mode} "
+        f"vmec_response_mode={geometry_context.vmec_response_mode} all_finite={report['all_finite']} "
         f"elapsed_s={elapsed_s:.3f}",
         flush=True,
     )
@@ -5469,6 +5482,12 @@ def _run_realtime_geometry_reverse_mode(
     # Use the same entrypoint as the realtime forward solver for the primal
     # runtime.  Geometry-context helpers below are only for derivative-side
     # support-payload pullbacks against VMEC harmonics.
+    print(
+        "[autodiff-gate] realtime geometry VMEX lanes: "
+        f"primal={geom_cfg.get('vmec_lane', 'forward')} pullback=ad "
+        f"response={geom_cfg.get('vmec_response_mode', 'raw_block')}",
+        flush=True,
+    )
     phase_start = time.perf_counter()
     baseline_runtime, baseline_state = build_runtime_context(config)
     jax.block_until_ready(jax.tree_util.tree_leaves(baseline_state))
@@ -5886,6 +5905,12 @@ def build_argument_parser():
             "profile-only reverse lane. 'profiles_plus_realtime_geometry' adds "
             "selected realtime VMEC boundary parameters to the active profile parameters."
         ),
+    )
+    parser.add_argument(
+        "--vmec-response-mode",
+        choices=("raw_block", "main"),
+        default=None,
+        help="VMEX geometry derivatives: existing raw block or main's certified multi-RHS APIs.",
     )
     parser.add_argument(
         "--reverse-geometry-parameter",
@@ -7009,8 +7034,6 @@ def main() -> None:
         if reverse_segment_length <= 0:
             raise SystemExit("[autodiff-gate] --reverse-segment-length must be positive when provided.")
     reverse_direct_stage_adjoint = not bool(args.reverse_transpose_fallback)
-    if str(args.ntx_exact_derivative_field_pullback_mode) == "compact_vjp":
-        _check_compact_ntx_derivative_pullback_available()
     effective_ntx_exact_derivative_mode = str(args.ntx_exact_derivative_mode)
 
     config = _prepare_benchmark_config(
@@ -7022,6 +7045,11 @@ def main() -> None:
         ntx_exact_derivative_pullback_algebra=args.ntx_exact_derivative_pullback_algebra,
         radau_jacobian_reuse_mode=args.radau_jacobian_reuse_mode,
     )
+    _check_ntx_derivative_pullback_for_config(
+        config, str(args.ntx_exact_derivative_field_pullback_mode)
+    )
+    if args.vmec_response_mode is not None:
+        config.setdefault("geometry", {})["vmec_response_mode"] = args.vmec_response_mode
     _apply_transport_solver_backend_override(config, args.transport_solver_backend_override)
     try:
         _validate_replay_jacobian_reuse_mode(args, config)
@@ -7045,6 +7073,11 @@ def main() -> None:
             and not bool(args.initial_er_root_only_optimization_smoke)
         ),
     )
+    if is_database_geometry_reverse and str(neoclassical_cfg.get("interpolation_mode", "generic")).strip().lower() == "preprocessed_3d_radial_ntss1d":
+        for suffix in ("", "root_", "bootstrap_"):
+            key = f"reverse_database_{suffix}interpolation_transpose_mode"
+            if getattr(args, key) != "established":
+                parser.error("NTSS1D requires --" + key.replace("_", "-") + " established.")
     database_performance_override = (
         args.reverse_database_initial_support_mode != "split"
         or args.reverse_database_initial_state_mode != "generic"
@@ -7930,4 +7963,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from check_saved_transport_baseline_repeatability import run_benchmark
+    run_benchmark(main)

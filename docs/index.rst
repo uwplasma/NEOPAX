@@ -47,6 +47,8 @@ and differentiable transport/geometry workflows.
    architecture
    mirror_geometry
    transport_physics_and_flux_models
+   ambipolarity_methods
+   entropy_models
    solver_backends
    expensive_response_methods
 

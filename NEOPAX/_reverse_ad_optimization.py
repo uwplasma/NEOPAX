@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _reverse_ad_transport as _transport_reverse
-from ._ambipolarity import AMBIPOLARITY_MODEL_REGISTRY, _ambipolarity_local_charge_flux_setup
+from ._ambipolarity import _ambipolarity_root_solver
 from ._constants import elementary_charge
 from ._reverse_ad_parameters import (
     PROFILE_PARAMETER_ORDER,
@@ -1726,101 +1726,15 @@ def build_initial_er_transport_reverse_stage(
             runtime=_runtime_from_leaves(geometry_leaves, support_leaves),
         )
 
-    # This deliberately lives only in the optimization stage.  The benchmark
-    # implementation retains its existing radial lax.map route unchanged.
-    # Here each radius is an independently cached bounded computation, rather
-    # than compiling the whole selected-root profile as one program.
-    try:
-        stage_r_grid = np.asarray(runtime.geometry.r_grid_half)
-        skip_axis_root = bool(stage_r_grid.size and abs(float(stage_r_grid[0])) <= 1.0e-14)
-    except Exception:
-        skip_axis_root = False
-
     def _single_radius_root(state, radius_index, geometry_leaves, support_leaves):
         runtime_current = _runtime_from_leaves(geometry_leaves, support_leaves)
-        amb_cfg, model_name, _entropy_model, params = initial_er_root_setup(
+        amb_cfg, model_name, entropy_model, params = initial_er_root_setup(
             dict(config), runtime_current
         )
-        (
-            _n_radial,
-            _runtime_skip_axis_root,
-            _local_particle_flux,
-            gamma_func_factory,
-            entropy_func_factory,
-        ) = _ambipolarity_local_charge_flux_setup(
-            state,
-            params,
-            runtime_current.models.flux,
-            amb_cfg,
+        solve, _ = _ambipolarity_root_solver(
+            state, params, runtime_current.models.flux, amb_cfg, model_name, entropy_model
         )
-        del _n_radial, _runtime_skip_axis_root, _local_particle_flux
-        root_finder = AMBIPOLARITY_MODEL_REGISTRY.get(str(model_name).strip().lower())
-        if root_finder is None:
-            raise ValueError(f"Unknown ambipolarity model: {model_name}")
-        model_name_normalized = str(model_name).strip().lower()
-
-        if model_name_normalized in ("two_stage", "adaptive"):
-            max_roots = int(amb_cfg.get("er_ambipolar_max_roots", 3))
-            zero_roots = jnp.full((max_roots,), jnp.nan, dtype=jnp.float64).at[0].set(0.0)
-            zero_entropies = jnp.zeros((max_roots,), dtype=jnp.float64)
-            zero_best = jnp.asarray(0.0, dtype=jnp.float64)
-            zero_count = jnp.asarray(1, dtype=jnp.int32)
-
-            def _skip_center(_):
-                return zero_roots, zero_entropies, zero_best, zero_count
-
-            def _run_root_finder(_):
-                arguments = {
-                    "Er_range": (
-                        float(amb_cfg.get("er_ambipolar_scan_min", -20.0)),
-                        float(amb_cfg.get("er_ambipolar_scan_max", 20.0)),
-                    ),
-                    "n_coarse": int(amb_cfg.get("er_ambipolar_n_coarse", 24)),
-                    "n_refine": int(amb_cfg.get("er_ambipolar_n_refine", 8)),
-                    "max_roots": max_roots,
-                    "tol": float(amb_cfg.get("er_ambipolar_tol", 1.0e-6)),
-                    "x_tol": float(amb_cfg.get("er_ambipolar_x_tol", 1.0e-6)),
-                    "maxiter": int(amb_cfg.get("er_ambipolar_maxiter", 12)),
-                    "er_scan_batch_mode": amb_cfg.get("er_ambipolar_scan_batch_mode", "vmap"),
-                    "er_scan_batch_size": amb_cfg.get("er_ambipolar_scan_batch_size"),
-                    "Gamma_func": gamma_func_factory(radius_index),
-                    "entropy_func": entropy_func_factory(radius_index),
-                }
-                if model_name_normalized == "adaptive":
-                    arguments.update(
-                        {
-                            "n_init": int(amb_cfg.get("er_ambipolar_adaptive_n_init", 16)),
-                            "n_subdiv": int(amb_cfg.get("er_ambipolar_adaptive_n_subdiv", 2)),
-                            "n_rounds": int(amb_cfg.get("er_ambipolar_adaptive_n_rounds", 2)),
-                            "max_brackets": int(amb_cfg.get("er_ambipolar_adaptive_max_brackets", 24)),
-                        }
-                    )
-                    arguments.pop("n_coarse", None)
-                return root_finder(**arguments)
-
-            if skip_axis_root:
-                return jax.lax.cond(
-                    jnp.asarray(radius_index, dtype=jnp.int32) == 0,
-                    _skip_center,
-                    _run_root_finder,
-                    operand=None,
-                )
-            return _run_root_finder(None)
-
-        if model_name_normalized in ("multistart", "multistart_clustered"):
-            return root_finder(
-                Gamma_func=gamma_func_factory(radius_index),
-                entropy_func=entropy_func_factory(radius_index),
-                Er_range=(
-                    float(amb_cfg.get("er_ambipolar_scan_min", -20.0)),
-                    float(amb_cfg.get("er_ambipolar_scan_max", 20.0)),
-                ),
-                n_starts=int(amb_cfg.get("er_ambipolar_n_starts", 32)),
-                tol=float(amb_cfg.get("er_ambipolar_tol", 1.0e-6)),
-                maxiter=int(amb_cfg.get("er_ambipolar_maxiter", 12)),
-                cluster_tol=float(amb_cfg.get("er_ambipolar_cluster_tol", 1.0e-3)),
-            )
-        raise ValueError(f"Ambipolarity model '{model_name}' not recognized or not implemented.")
+        return solve(radius_index)
 
     single_radius_root = jax.jit(_single_radius_root, inline=False)
 

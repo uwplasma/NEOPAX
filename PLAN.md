@@ -624,13 +624,14 @@ Why this phase was added:
 - the intended cleanup is architectural, not a change in transport or neoclassical physics
 
 Target structure:
-- one public database façade module, e.g. `_databases.py`, that:
+- one database module, `_monoenergetic_databasee.py`, that:
+  - holds all database classes and NTX/NTSS table preparation
   - exposes the supported database-loading/building entry points
   - dispatches by database kind / preprocessing mode / interpolation mode
-- one public interpolator façade module, e.g. `_interpolators.py`, that:
+- one interpolation module, `_monenergetic_interpolators.py`, that:
+  - holds generic, preprocessed and NTSS kernels and their AD pullbacks
   - exposes the supported interpolator-building entry points
   - dispatches by preprocessing kind / dimensionality / source layout
-- internal implementations may still remain split across specialized files where that keeps the code easier to maintain
 
 Primary tasks for this phase:
 - define the intended public database/interpolator entry points used by the rest of NEOPAX
@@ -640,11 +641,29 @@ Primary tasks for this phase:
   - internal implementation modules
 
 Progress so far:
-- added a first shared monoenergetic façade in `NEOPAX/_monoenergetic.py`
-  - centralizes `interpolation_mode -> database loader`
-  - centralizes `database instance -> database kind`
-- added a shared interpolator façade in `NEOPAX/_monoenergetic_interpolators.py`
-  - centralizes `database kind -> interpolation kernel`
+- on `en/v0_main_cleanup`, merged database containers/preparation and loader/type
+  dispatch into `NEOPAX/_monoenergetic_databasee.py`, retaining all eight types
+- merged the three numerical interpolation modules and the kernel registry into
+  `NEOPAX/_monenergetic_interpolators.py`; consolidated the identical `_lagrange3`
+  helper and retained the numerical kernels and explicit AD pullbacks
+- updated source, test and benchmark imports to the two modules; removed the
+  superseded modules instead of keeping forwarding shells
+- merge validation: all 102 original function/class definitions and all numeric
+  constants/registries are AST-identical; all 29 callers change only imports or
+  module references; 44 focused loading, dispatch, stencil and AD tests pass
+- all eight modes match before/after in 40 synthetic value/derivative checks.
+  The grouped `preprocessed_ntss` coefficient VJP retains nine pre-existing
+  nonfinite entries in this synthetic probe; this is separate from the merge
+  and from `preprocessed_3d_radial_ntss1d` used by the saved-table wHe case
+- follow-up cleanup reduces the database module from 678 to 646 lines and the
+  interpolation module from 2,786 to 2,154 lines (664 lines removed): nineteen
+  unreferenced functions removed, four identical radial blocks shared, duplicate
+  fraction code consolidated, and eight loader wrappers replaced by one
+- cleanup validation: retained formulas and database classes are AST-identical
+  after expanding the shared helper; 40 before/after value/AD comparisons match
+  and 44 focused tests pass. Compiled CPU temporary/argument/output bytes are
+  unchanged for the three preprocessed radial kernels; no transport solve or
+  full GPU performance measurement was run
 - switched `_orchestrator.py::_build_database(...)` to use the shared loader façade instead of open-coded `if/elif` selection
 - switched `_neoclassical.py` center/face flux backend selection to a shared dispatch keyed by database kind instead of repeated `isinstance(...)` chains
 - switched the main `get_Lij_matrix(...)` / `get_Lij_matrix_at_radius(...)` path to the shared interpolator façade
@@ -653,8 +672,6 @@ Progress so far:
 - added a regression check for the default shared interpolation-kernel selection
 
 What is still left:
-- decide whether the longer-term public name should stay `_monoenergetic.py` or be folded into a broader `_databases.py` / `_interpolators.py` façade pair
-  - legacy compatibility shims
 - check for any remaining duplicated mode-selection logic in smaller side paths outside the main orchestrator/neoclassical flow
 - document the supported database/interpolator pathways in one place
 - run full test validation in a proper environment, beyond the current parse checks and focused regression additions

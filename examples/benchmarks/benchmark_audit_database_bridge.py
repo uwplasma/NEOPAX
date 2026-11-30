@@ -23,8 +23,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import NEOPAX
-from NEOPAX._database import Monoenergetic
-from NEOPAX._monoenergetic_interpolators import monoenergetic_interpolation_kernel
+from NEOPAX._monoenergetic_databasee import Monoenergetic
+from NEOPAX._monenergetic_interpolators import monoenergetic_interpolation_kernel
 from NEOPAX._orchestrator import build_runtime_context
 
 DEFAULT_DATABASE_CONFIG = Path("examples/benchmarks/Calculate_Fluxes_noHe_ntx_database_benchmark.toml")

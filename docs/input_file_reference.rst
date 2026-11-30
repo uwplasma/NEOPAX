@@ -227,12 +227,50 @@ Example:
 
     [ambipolarity]
     er_ambipolar_method = "two_stage"
+    er_ambipolar_entropy = "proxy"
     er_ambipolar_scan_min = -50.0
     er_ambipolar_scan_max = 50.0
     er_ambipolar_n_coarse = 80
     er_ambipolar_n_refine = 8
     er_ambipolar_max_roots = 3
     er_ambipolar_tol = 1.0e-6
+
+``two_stage`` automatically uses safeguarded secant/bisection on CPU and
+Chandrupatla refinement on CUDA/ROCm, with the same TOML parameters. Retired
+adaptive, multistart and continuation implementations are no longer selectable.
+``n_refine`` permits the initial midpoint plus that many additional flux
+queries per active bracket; the older ``er_ambipolar_maxiter`` key does not
+override this budget. Scan-point roots are counted once, and failed searches
+return NaN with a zero root count. As in the historical solver, finite
+bracketed candidates are retained when the refinement limit is reached;
+the tolerances are stopping criteria, not a convergence guarantee.
+An already converged root is no longer overwritten, and a missing root
+preserves the input field and its identity derivative.
+Optimization now uses the same state-centre axis convention as initialization.
+See :doc:`ambipolarity_methods` for the solved equation, algorithms, root
+selection and implicit differentiation rule.
+
+Root selection is controlled by ``er_ambipolar_entropy``:
+
+- ``"proxy"`` (default): minimize :math:`\sum_s |\Gamma_s|`, preserving
+  the previous selection metric.
+- ``"full"``: minimize radial particle-plus-energy entropy production.
+  This uses the kinetic-energy flux in eV/(m^2 s), with temperature in keV.
+  Negative values are not clipped. It is a radial transport contribution,
+  not a complete plasma entropy budget or a separate entropy equation.
+
+See :doc:`entropy_models` for the formulas, units, conductive-heat conversion,
+available families and extension contract.
+
+The selector applies to radial root selection in both initialization and
+reverse-AD optimization. The private floating outer-edge initializer instead
+tracks the root nearest its final-centre seed. ``[neoclassical].entropy_model``
+selects the registered family; ``er_ambipolar_entropy`` selects its proxy/full
+definition. Both are available for ``ntx_database``, ``ntx_scan_runtime``,
+``ntx_exact_lij_runtime`` and ``fluxes_r_file``. The formulas live in
+``_entropy_models.py`` and use the selected flux implementation's outputs.
+Full entropy evaluates heat flux only at candidate roots and reuses the local
+neoclassical boundary closure, with no new equilibrium or NTX scan build.
 
 Optional batching controls for the trial-``Er`` scan:
 

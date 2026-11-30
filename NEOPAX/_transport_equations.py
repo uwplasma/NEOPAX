@@ -36,7 +36,7 @@ from ._state import (
     get_v_thermal,
 )
 from ._neoclassical import _collisionality_kind
-from ._monoenergetic import database_with_geometry_scale
+from ._monoenergetic_databasee import database_with_geometry_scale
 
 DENSITY_STATE_TO_PHYSICAL = 1.0e20
 PARTICLE_FLUX_PHYSICAL_TO_STATE = 1.0e-20
@@ -1799,7 +1799,7 @@ def build_equation_system_from_config(config, species):
     config before delegating to ``build_equation_system``.
     """
     from ._boundary_conditions import build_boundary_condition_model
-    from ._database import Monoenergetic
+    from ._monoenergetic_databasee import Monoenergetic
     from ._energy_grid_models import get_energy_grid_model
     from ._geometry_models import get_geometry_model
     from ._source_models import build_source_models_from_config

@@ -11,7 +11,7 @@ from ._optimization_diagnostics import reverse_checkpoint
 
 from ._ambipolarity import solve_ambipolarity_roots_radial_jax
 from ._entropy_models import get_entropy_model
-from ._monoenergetic import database_with_geometry_scale
+from ._monoenergetic_databasee import database_with_geometry_scale
 from ._transport_flux_models import (
     DENSITY_STATE_TO_PHYSICAL,
     NTXDatabaseTransportModel,
@@ -78,7 +78,7 @@ def initial_er_root_setup(config: dict, runtime):
         "entropy_model",
         runtime.solver_parameters.get("neoclassical_flux_model", "ntx_database"),
     )
-    entropy_model = get_entropy_model(entropy_model_name)
+    entropy_model = get_entropy_model(entropy_model_name, amb_cfg.get("er_ambipolar_entropy", "proxy"))
     params = {
         "species": runtime.species,
         "energy_grid": runtime.energy_grid,

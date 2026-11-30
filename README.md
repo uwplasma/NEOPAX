@@ -140,4 +140,27 @@ To run an example simply do:
 python examples/Calculate_Fluxes/Fluxes_Calculation.py
 ```
 
+## Project Roadmap
+
+- **Solvax upstream candidates:** consider moving the generic safeguarded
+  secant/bisection and Chandrupatla bracket refiners from `_ambipolarity.py`
+  into Solvax. Solvax 0.35.1 does not provide equivalent refiners;
+  `root_solve` wraps a supplied rootfinder for implicit differentiation.
+  Keep coarse root discovery, entropy selection, physical flux evaluation
+  and selected-root AD/fallback policies in NEOPAX. Any extraction must
+  preserve tolerances, query budgets, candidate masking and nonfinite
+  handling, and verify root/AD parity plus CPU/GPU timing and memory.
+  This is a future code-sharing opportunity; no migration or additional
+  performance improvement is established.
+
+- **Database-query memory:** investigate evaluating only the selected radial
+  interpolation stencil when querying the coefficient table built from the
+  current geometry. All configured NTX surfaces would still be solved and the
+  resulting table reused. A preliminary GPU interpolation probe reduced
+  temporary workspace and runtime without batching or changing resolution.
+  This optimization is **not implemented in production**: complete particle,
+  heat and corrected-bootstrap fluxes, plus profile and geometry derivative
+  rules, still need validation. It does not establish a memory saving in the
+  NTX solves themselves.
+
 ## Contributing

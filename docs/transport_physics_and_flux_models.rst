@@ -255,6 +255,12 @@ current implementation:
 This is the same broad NTX/NTSS-style strategy: monoenergetic transport data
 first, thermodynamic-force assembly second, fluxes last.
 
+The source code groups table containers, NTX/NTSS preparation, loading and
+geometry-scale updates in ``NEOPAX/_monoenergetic_databasee.py``. Generic,
+preprocessed and NTSS interpolation kernels, their sparse AD pullbacks and
+database-kind selection live in ``NEOPAX/_monenergetic_interpolators.py``.
+The existing interpolation-mode names select the same numerical methods.
+
 
 Built-In Neoclassical Models
 ----------------------------

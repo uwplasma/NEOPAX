@@ -31,8 +31,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import NEOPAX
-from NEOPAX._database import D11_POSITIVE_FLOOR
-from NEOPAX._monoenergetic_interpolators import monoenergetic_interpolation_kernel
+from NEOPAX._monoenergetic_databasee import D11_POSITIVE_FLOOR
+from NEOPAX._monenergetic_interpolators import monoenergetic_interpolation_kernel
 from NEOPAX._orchestrator import build_runtime_context
 from NEOPAX._transport_flux_models import _import_ntx
 

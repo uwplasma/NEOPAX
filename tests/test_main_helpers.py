@@ -41,24 +41,31 @@ from NEOPAX._reverse_ad_transport import (
     prepare_realtime_geometry_support_segment_core_setup,
     realtime_geometry_payload_pullback_result,
 )
-from NEOPAX._monoenergetic import (
+from NEOPAX._monoenergetic_databasee import (
     MONOENERGETIC_KIND_GENERIC,
     MONOENERGETIC_KIND_PREPROCESSED_3D_NTSS1D_FIXED,
     MONOENERGETIC_KIND_PREPROCESSED_3D_RADIAL_NTSS1D,
-    load_monoenergetic_database,
-    database_with_geometry_scale,
-    monoenergetic_database_kind,
-)
-from NEOPAX._database import Monoenergetic
-from NEOPAX._database_preprocessed import (
+    Monoenergetic,
     PreprocessedMonoenergetic3D,
     PreprocessedMonoenergetic3DNTSSRadius,
     PreprocessedMonoenergetic3DNTSSRadiusNTSS1D,
     PreprocessedMonoenergetic3DNTSSRadiusNTSS1DFixedNU,
+    database_with_geometry_scale,
+    load_monoenergetic_database,
+    monoenergetic_database_kind,
 )
-from NEOPAX._interpolators_preprocessed import (
+from NEOPAX._monenergetic_interpolators import (
     _bilinear,
+    evaluate_monoenergetic_interpolation_stencil,
+    get_Dij,
     get_Dij_preprocessed_3d_ntss_radius,
+    materialize_monoenergetic_sparse_coordinate_bar,
+    materialize_monoenergetic_sparse_table_bar,
+    monoenergetic_interpolation_kernel,
+    monoenergetic_interpolation_sparse_coordinate_bar,
+    monoenergetic_interpolation_sparse_table_bar,
+    monoenergetic_interpolation_stencil,
+    monoenergetic_interpolation_table_bar,
     radial_preprocessed_interpolation_stencil,
     radial_preprocessed_interpolation_table_bar,
 )
@@ -70,17 +77,6 @@ from NEOPAX._neoclassical import (
     pullback_legacy_radial_database_flux_support_sparse,
     pullback_preprocessed_radial_database_face_fluxes,
     pullback_preprocessed_radial_database_fluxes,
-)
-from NEOPAX._monoenergetic_interpolators import monoenergetic_interpolation_kernel
-from NEOPAX._interpolators import (
-    evaluate_monoenergetic_interpolation_stencil,
-    get_Dij,
-    materialize_monoenergetic_sparse_coordinate_bar,
-    materialize_monoenergetic_sparse_table_bar,
-    monoenergetic_interpolation_sparse_coordinate_bar,
-    monoenergetic_interpolation_sparse_table_bar,
-    monoenergetic_interpolation_stencil,
-    monoenergetic_interpolation_table_bar,
 )
 from NEOPAX._source_models import get_source_model
 from NEOPAX._species import Species
@@ -2348,7 +2344,7 @@ def test_load_monoenergetic_database_dispatches_from_mode(monkeypatch):
     geometry = types.SimpleNamespace(a_b=1.2)
 
     monkeypatch.setattr(
-        "NEOPAX._monoenergetic.PreprocessedMonoenergetic3DNTSSRadiusNTSS1DFixedNU.read_ntx",
+        "NEOPAX._monoenergetic_databasee.PreprocessedMonoenergetic3DNTSSRadiusNTSS1DFixedNU.read_ntx",
         classmethod(lambda cls, a_b, ntx_file: {"kind": "fixed", "a_b": a_b, "file": ntx_file}),
     )
 

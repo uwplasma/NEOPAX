@@ -243,16 +243,9 @@ def build_profiles(profile_cfg: dict[str, Any], field, n_species: int) -> Profil
         # Optionally override Er with ambipolar root initialization
         er_init_mode = str(profile_cfg.get("er_initialization_mode", "analytical")).lower()
         if er_init_mode == "ambipolar_root":
-            # Import here to avoid circular import
-            from ._ambipolarity import find_ambipolar_Er_min_entropy_jit
             # Dummy Gamma/entropy functions: user must provide get_Neoclassical_Fluxes, species, grid, field, database
             # For now, raise NotImplementedError to indicate where user must connect physics
             raise NotImplementedError("Ambipolar root initialization for Er requires access to get_Neoclassical_Fluxes, species, grid, field, database, and initial profiles. Implement this logic in your driver script or extend build_profiles to accept these arguments.")
-            # Example (pseudo-code):
-            # for i in range(n_radial):
-            #     def gamma(er): ...
-            #     def entropy(er): ...
-            #     profile_set.Er[i] = find_ambipolar_Er_min_entropy_jit(gamma, entropy, ...)[0]
 
         return profile_set
 

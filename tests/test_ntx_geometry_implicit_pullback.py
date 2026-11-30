@@ -28,9 +28,11 @@ from NEOPAX._transport_flux_models import (
     _float_delta_tree_like,
     _sanitize_float_delta_bar_tree,
 )
-from NEOPAX._database_preprocessed import PreprocessedMonoenergetic3DNTSSRadius
-from NEOPAX._database import Monoenergetic
-from NEOPAX._monoenergetic import database_with_geometry_scale
+from NEOPAX._monoenergetic_databasee import (
+    Monoenergetic,
+    PreprocessedMonoenergetic3DNTSSRadius,
+    database_with_geometry_scale,
+)
 from NEOPAX._neoclassical import (
     _collisionality_kind,
     _ntss_radial_flux_correction_terms,
@@ -440,7 +442,8 @@ def test_database_root_coordinate_pullback_matches_compact_query_vjp(monkeypatch
         D33=jnp.zeros((5, 2, 2)),
     )
     model = NTXDatabaseTransportModel(
-        species=object(), energy_grid=object(), geometry=object(), database=database
+        species=object(), energy_grid=object(), geometry=object(), database=database,
+        bc_density=object(),  # Keep this stub on the custom-model/BC VJP path.
     )
     state = TransportState(
         density=jnp.ones((2, 2)), pressure=jnp.ones((2, 2)),

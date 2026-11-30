@@ -9,7 +9,7 @@ from __future__ import annotations
 from .api import RunResult, prepare_config, run
 from .version import __version__, __version_tuple__, version, version_tuple
 
-from ._database import Monoenergetic
+from ._monoenergetic_databasee import Monoenergetic
 from ._neoclassical import (
     get_Neoclassical_Fluxes,
     get_Neoclassical_Fluxes_Faces,

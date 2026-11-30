@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import NEOPAX
-from NEOPAX._monoenergetic_interpolators import monoenergetic_interpolation_kernel
+from NEOPAX._monenergetic_interpolators import monoenergetic_interpolation_kernel
 from NEOPAX._neoclassical import _nu_over_vnew
 from NEOPAX._orchestrator import build_runtime_context
 from NEOPAX._state import get_v_thermal, safe_density

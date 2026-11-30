@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 def prepare_case(objectives, energies):
     import jax.numpy as jnp
     import numpy as np
-    from NEOPAX._database import Monoenergetic
+    from NEOPAX._monoenergetic_databasee import Monoenergetic
 
     rho = jnp.asarray([0.12247, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
     nu = jnp.asarray([
@@ -55,7 +55,7 @@ def prepare_case(objectives, energies):
 def build_kernels():
     import jax
     import jax.numpy as jnp
-    from NEOPAX._interpolators import monoenergetic_interpolation_table_bar
+    from NEOPAX._monenergetic_interpolators import monoenergetic_interpolation_table_bar
 
     def kernel(database, radius, queries_nu, queries_er, bars, *, coefficient_vmap):
         tables = (database.D11_log, database.D13, database.D33)

@@ -80,6 +80,26 @@ Like flux models, source models should remain:
 - shape-stable
 
 
+Entropy Calculations
+--------------------
+
+Entropy models are registered separately for a flux-model family and a
+selection (``"proxy"`` or ``"full"``) in ``NEOPAX._entropy_models``.
+The built-in database and realtime NTX families provide both selections.
+``get_entropy_model("ntx_scan_runtime", "full")`` returns the full model;
+omitting the second argument preserves the proxy default.
+
+A registered callable takes ``(state, fluxes)`` and returns a JAX scalar.
+For radial root selection, ``state.Er`` contains the candidate field and
+``fluxes["radius_index"]`` identifies its centre. The dict contains local
+``Gamma``/``Gamma_total`` arrays and, for full entropy, ``Q``/``Q_total``,
+``temperature`` in keV and thermodynamic forces ``A1`` and ``A2``.
+Use ``register_entropy_model(family, callable, selection="full")`` to override
+one family/selection pair without changing the other. Keep the callable
+JIT-compatible and avoid converting its result to a Python ``float``.
+See :doc:`entropy_models` for the definitions, units and root-selection policy.
+
+
 Validated Registration
 ----------------------
 

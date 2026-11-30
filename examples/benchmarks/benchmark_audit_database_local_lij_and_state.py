@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
 
 import NEOPAX
 from NEOPAX._cell_variable import get_gradient_density, get_gradient_temperature
-from NEOPAX._monoenergetic_interpolators import monoenergetic_interpolation_kernel
+from NEOPAX._monenergetic_interpolators import monoenergetic_interpolation_kernel
 from NEOPAX._neoclassical import _nu_over_vnew_local, get_Lij_matrix_local
 from NEOPAX._orchestrator import build_runtime_context
 from NEOPAX._species import (

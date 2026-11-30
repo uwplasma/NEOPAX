@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from NEOPAX._database import Monoenergetic
+from NEOPAX._monoenergetic_databasee import Monoenergetic
 from NEOPAX._species import Species
 from NEOPAX._state import TransportState
 from NEOPAX._transport_flux_models import (

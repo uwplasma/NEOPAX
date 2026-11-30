@@ -1,5 +1,14 @@
 # Two-Stage Adaptive Ambipolar Root-Finding Refactor
 
+This is a historical design note. On `en/v0_main_cleanup`, only `two_stage`
+is supported; the dense, adaptive and continuation alternatives mentioned
+below have been removed. Current options, entropy formulas and batching
+controls are documented in `input_file_reference.rst`. The current CPU/GPU
+refiners and solved equation are documented in `ambipolarity_methods.rst`.
+The numerical search
+is JAX-compatible; reverse derivatives use the separate implicit-root rule,
+rather than differentiating the root-search iterations.
+
 ## Motivation
 - Reduce memory usage and speed up root-finding by only refining where roots are bracketed.
 - Use a coarse scan (n_coarse) to bracket roots, then refine each bracket with Newton-bisection (n_refine).

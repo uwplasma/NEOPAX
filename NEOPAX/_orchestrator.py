@@ -18,7 +18,6 @@ import jax
 import jax.numpy as jnp
 
 from ._ambipolarity import (
-    find_ambipolar_Er_min_entropy_jit_adaptive,
     find_ambipolar_Er_min_entropy_jit_multires,
     pad_and_sort_roots_for_plotting,
     plot_roots,
@@ -26,8 +25,10 @@ from ._ambipolarity import (
     solve_ambipolarity_roots_radial,
     write_ambipolarity_hdf5,
 )
-from ._database import Monoenergetic
-from ._monoenergetic import load_monoenergetic_database
+from ._monoenergetic_databasee import (
+    Monoenergetic,
+    load_monoenergetic_database,
+)
 from ._entropy_models import get_entropy_model
 from ._profiles import build_profiles
 from ._source_models import (
@@ -458,10 +459,10 @@ def _initialize_floating_er_edge_node(
     """
     amb_cfg = dict(config.get("ambipolarity", {}))
     method = str(amb_cfg.get("er_ambipolar_method", "two_stage")).strip().lower()
-    if method not in {"two_stage", "adaptive"}:
+    if method != "two_stage":
         raise ValueError(
             "floating_ambipolar_edge_node initialization currently requires "
-            "er_ambipolar_method='two_stage' or 'adaptive'."
+            "er_ambipolar_method='two_stage'."
         )
 
     solver_cfg = runtime.solver_parameters
@@ -537,19 +538,9 @@ def _initialize_floating_er_edge_node(
         "er_scan_batch_mode": amb_cfg.get("er_ambipolar_scan_batch_mode", "vmap"),
         "er_scan_batch_size": amb_cfg.get("er_ambipolar_scan_batch_size", None),
     }
-    if method == "two_stage":
-        roots, _entropies, _best, n_roots = find_ambipolar_Er_min_entropy_jit_multires(
-            n_coarse=int(amb_cfg.get("er_ambipolar_n_coarse", 24)),
-            **root_args,
-        )
-    else:
-        roots, _entropies, _best, n_roots = find_ambipolar_Er_min_entropy_jit_adaptive(
-            n_init=int(amb_cfg.get("er_ambipolar_adaptive_n_init", 16)),
-            n_subdiv=int(amb_cfg.get("er_ambipolar_adaptive_n_subdiv", 2)),
-            n_rounds=int(amb_cfg.get("er_ambipolar_adaptive_n_rounds", 2)),
-            max_brackets=int(amb_cfg.get("er_ambipolar_adaptive_max_brackets", 24)),
-            **root_args,
-        )
+    roots, _entropies, _best, n_roots = find_ambipolar_Er_min_entropy_jit_multires(
+        n_coarse=int(amb_cfg.get("er_ambipolar_n_coarse", 24)), **root_args,
+    )
     del _entropies, _best
     valid = jnp.arange(roots.shape[0]) < n_roots
     nearest_index = jnp.argmin(jnp.where(valid, jnp.abs(roots - seed), jnp.inf))
@@ -619,7 +610,7 @@ def _maybe_initialize_er_from_ambipolarity(config: dict, runtime: RuntimeContext
         "entropy_model",
         runtime.solver_parameters.get("neoclassical_flux_model", "ntx_database"),
     )
-    entropy_model = get_entropy_model(entropy_model_name)
+    entropy_model = get_entropy_model(entropy_model_name, amb_cfg.get("er_ambipolar_entropy", "proxy"))
     params = {
         "species": runtime.species,
         "energy_grid": runtime.energy_grid,
@@ -1024,6 +1015,7 @@ def build_runtime_context(config: dict) -> tuple[RuntimeContext, TransportState 
             param_n=int(geom_cfg.get("vmec_param_n", 0)),
             mboz=_optional_config_int(geom_cfg.get("mboz", geom_cfg.get("vmec_mboz"))),
             nboz=_optional_config_int(geom_cfg.get("nboz", geom_cfg.get("vmec_nboz"))),
+            vmec_response_mode=geom_cfg.get("vmec_response_mode", "raw_block"),
         )
         lane = str(geom_cfg.get("vmec_lane", "forward")).strip().lower()
         param_delta = float(geom_cfg.get("vmec_param_delta", 0.0))
@@ -1102,7 +1094,7 @@ def prepare_transport_solver_components(
             "entropy_model",
             runtime.solver_parameters.get("neoclassical_flux_model", "ntx_database"),
         )
-        entropy_model = get_entropy_model(entropy_model_name)
+        entropy_model = get_entropy_model(entropy_model_name, amb_cfg.get("er_ambipolar_entropy", "proxy"))
         _, _, best_roots, _, = solve_ambipolarity_roots_radial(
             state=state,
             config=config,

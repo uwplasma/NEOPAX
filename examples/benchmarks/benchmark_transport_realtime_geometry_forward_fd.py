@@ -48,13 +48,17 @@ from NEOPAX._reverse_ad_initial_er import (  # noqa: E402
     initial_er_charge_flux_residual_er_derivative,
     initial_er_charge_flux_residuals,
 )
-from NEOPAX._reverse_ad_transport import objective_scalar_by_index  # noqa: E402
+from NEOPAX._reverse_ad_transport import initial_state_for_parameter_vector, objective_scalar_by_index  # noqa: E402
+from NEOPAX._optimization_diagnostics import save_gradient_audit  # noqa: E402
 from NEOPAX._geometry_autodiff import (  # noqa: E402
+    _main_vmec_state_tangent_batch,
+    normalize_vmec_response_mode,
     _implicit_params_with_boundary_deltas,
     _solve_state_for_single_param,
     boundary_param_entries,
     build_runtime_context_for_geometry_param,
     build_runtime_context_for_vmec_state,
+    geometry_raw_block_solve_from_param_vector,
 )
 from NEOPAX._orchestrator import (  # noqa: E402
     _execution_device_context,
@@ -66,6 +70,7 @@ from NEOPAX._transport_solvers import (  # noqa: E402
     _RadauAcceptedStepAttemptContext,
     _build_prepared_radau_accepted_rollout,
     _build_prepared_radau_execution_context,
+    _pack_transport_state_arrays,
     _radau_apply_accepted_step_map,
     _radau_adaptive_schedule_rollout,
     _radau_forward_fd_run_prepared_on_realized_trace,
@@ -816,7 +821,15 @@ def _objectives_on_realtime_geometry_frozen_trace(
             replay=replay,
             runtime=runtime,
         )
-    return _objective_vector(replay["final_state"], runtime), replay
+    values = _objective_vector(replay["final_state"], runtime)
+    save_gradient_audit("fd_" + endpoint_label, labels=tuple(OBJECTIVE_LABELS), values=values,
+        initial_y=prepared_rollout.initial_carry.y, final_y=replay["final_carry"].y,
+        final_time=replay["final_carry"].t,
+        initial_state=state0, final_state=replay["final_state"], profile_values=profile_values,
+        fixed_inputs={"species": runtime.species, "energy_grid": runtime.energy_grid},
+        support={"geometry": runtime.geometry, "database": getattr(
+            getattr(runtime.models.flux, "neoclassical_model", runtime.models.flux), "database", None)})
+    return values, replay
 
 
 def _runtime_for_geometry_delta(config: dict[str, Any], geometry_parameter: str, delta_value):
@@ -850,7 +863,13 @@ def _param_unit_tangent_like(params, entry: dict[str, Any]):
     return dataclasses.replace(params, **leaves)
 
 
-def _manual_implicit_forward_state_tangent(*, params, param_tangent, cfg, x_star, dof_mask):
+def _manual_implicit_forward_state_tangent(
+    *, params, param_tangent, cfg, x_star, dof_mask, vmec_response_mode="raw_block",
+):
+    if normalize_vmec_response_mode(vmec_response_mode) == "main":
+        batch = jax.tree_util.tree_map(lambda value: value[None], param_tangent)
+        tangents = _main_vmec_state_tangent_batch(im, params, cfg, x_star, dof_mask, batch)
+        return jax.tree_util.tree_map(lambda value: value[0], tangents)
     if hasattr(im, "implicit_state_tangent_raw_block"):
         return im.implicit_state_tangent_raw_block(
             params,
@@ -893,89 +912,141 @@ def _manual_implicit_forward_state_tangent(*, params, param_tangent, cfg, x_star
     )[1]
 
 
+def _saved_ad_geometry_linearization(context, entries, baseline_delta, geom_cfg, reference):
+    """Restore the actual AD primal/direction; do not solve VMEX again."""
+    from NEOPAX._geometry_autodiff import (
+        GeometryRawBlockSolve, _current_implicit_params_cfg_for_param_vector,
+    )
+    from vmex.core.solver import SpectralState
+    from check_saved_compact_geometry_gradient import named_arrays
+    from check_saved_transport_baseline_repeatability import read_one
+
+    capture = read_one(reference, "ad_compact_geometry_*.npz")
+    tangents = read_one(reference, "ad_compact_tangents_*.npz")
+    labels = [str(tangents[f"parameter_labels[{i}]"])
+              for i in range(sum(k.startswith("parameter_labels[") for k in tangents))]
+    if len(labels) != len(set(labels)) or labels != [str(capture[f"parameter_labels[{i}]"])
+                  for i in range(sum(k.startswith("parameter_labels[") for k in capture))]:
+        raise ValueError("Saved AD geometry/tangent parameter labels differ")
+    entry = entries[0]
+    label = f"{entry['family']}:{entry['m']}:{entry['n']}"
+    column = labels.index(label)
+    mode = normalize_vmec_response_mode(context.vmec_response_mode)
+    if str(capture.get("vmec_response_mode", "raw_block")) != mode:
+        raise ValueError("Saved AD geometry response mode differs from FD configuration")
+    if capture["payload_bars[0]['geometry'].r_grid"].size != int(geom_cfg.get("n_radial", 51)):
+        raise ValueError("Saved AD radial resolution differs from FD configuration")
+    implicit, params, cfg = _current_implicit_params_cfg_for_param_vector(
+        context, jnp.asarray([baseline_delta], dtype=jnp.float64), entries,
+        max_iter=geom_cfg.get("vmec_max_iter"),
+        solver_device=str(geom_cfg.get("vmec_implicit_solver_device", "default")))
+    for field in dataclasses.fields(params):
+        a, b = np.asarray(getattr(params, field.name)), capture["params."+field.name]
+        if a.shape != b.shape or a.dtype != b.dtype or a.tobytes() != b.tobytes():
+            raise ValueError(f"Saved AD VMEC parameters differ from FD: {field.name}")
+    state = named_arrays(capture, "state.")
+    mask = named_arrays(capture, "mask.")
+    dots = named_arrays(tangents, "state_tangents.")
+    names = {f.name for f in dataclasses.fields(SpectralState)}
+    if any(set(values) != names for values in (state, mask, dots)):
+        raise ValueError("Saved AD spectral state/mask/tangent fields differ")
+    for name in names:
+        if (dots[name].shape != (len(labels), *state[name].shape)
+            or dots[name].dtype != state[name].dtype or mask[name].shape != state[name].shape
+            or any(not np.isfinite(values[name]).all() for values in (state, mask, dots))):
+            raise ValueError(f"Invalid saved AD geometry linearization: {name}")
+    restore = lambda values: SpectralState(**{k:jnp.asarray(v) for k,v in values.items()})
+    raw = GeometryRawBlockSolve(implicit, params, cfg, restore(state), restore(mask), tuple(entries),
+                               vmec_response_mode=mode)
+    return raw, restore({k:v[column] for k,v in dots.items()})
+
+
 def _frozen_linearized_vmec_geometry_bundle(
     config: dict[str, Any],
     geometry_parameter: str,
     *,
     baseline_delta: float,
+    retain_raw_solve: bool = False,
+    ad_geometry_reference: Path | None = None,
 ):
     geom_cfg = config.get("geometry", {})
     geometry_context = _geometry_context_from_config(config, geometry_parameter)
+    raw_solve = None
     specs = _geometry_param_specs_from_parameter_name(geometry_parameter)
     if len(specs) != 1:
         raise ValueError("This FD benchmark currently expects one geometry parameter.")
     (entry,) = boundary_param_entries(geometry_context, specs)
     solver_device = str(geom_cfg.get("vmec_implicit_solver_device", "default"))
-    params0 = _implicit_params_with_boundary_deltas(
-        geometry_context,
-        im,
-        jnp.asarray([0.0], dtype=jnp.float64),
-        (entry,),
-        solver_device=solver_device,
-    )
-    params = _implicit_params_with_boundary_deltas(
-        geometry_context,
-        im,
-        jnp.asarray([baseline_delta], dtype=jnp.float64),
-        (entry,),
-        solver_device=solver_device,
-    )
-    cfg_kwargs = {
-        "mode": "cli",
-        "multigrid": True,
-    }
-    if geom_cfg.get("vmec_max_iter") is not None:
-        cfg_kwargs["max_iterations"] = int(geom_cfg["vmec_max_iter"])
-    cfg = im.make_config(geometry_context.indata, **cfg_kwargs)
-
-    # The transport reverse benchmark's primal is built with the configured
-    # forward VMEC lane.  The frozen FD must use that *same* state as its zero
-    # point: using solve_implicit_with_aux() here instead gives a different
-    # nonlinear solve path and therefore a different transport/NTX baseline
-    # before the +/- h tangent endpoints are even formed.
+    lane = str(geom_cfg.get("vmec_lane", "forward")).strip().lower()
+    if ad_geometry_reference is not None and lane != "ad":
+        raise ValueError("--ad-geometry-reference requires the VMEC ad lane")
     print(
-        "[autodiff-gate] progress: baseline forward VMEC solve for "
+        f"[autodiff-gate] progress: baseline VMEC {lane} {'saved linearization' if ad_geometry_reference is not None else 'solve'} for "
         "frozen-linearized geometry FD "
         f"(mboz={geometry_context.mboz}, nboz={geometry_context.nboz})",
         flush=True,
     )
-    state_star = _solve_state_for_single_param(
-        geometry_context,
-        jnp.asarray(baseline_delta, dtype=jnp.float64),
-        lane=str(geom_cfg.get("vmec_lane", "forward")).strip().lower(),
-        max_iter=geom_cfg.get("vmec_max_iter"),
-        step_size=geom_cfg.get("vmec_step_size"),
-        jacobian_penalty=float(geom_cfg.get("vmec_jacobian_penalty", 1.0e3)),
-        solver_device=solver_device,
-    )
-
-    # The raw-block tangent needs the structural evolved-DOF mask, not the
-    # implicit solver's primal state.  VMEX defines that mask from the
-    # residual's structural support, so evaluate it at the forward state and
-    # retain the forward state above as the actual linearization point.
-    if not hasattr(im, "_dof_mask"):
-        raise RuntimeError(
-            "Frozen-linearized transport FD requires VMEX implicit._dof_mask "
-            "to form a raw-block tangent at the forward VMEC state."
+    if lane == "ad":
+        # Reuse the AD benchmark's primal/configuration/mask as one unit.
+        # A separate private _dof_mask call uses VMEX's default force evaluator,
+        # which can select a Pallas path unsupported by the installed JAX GPU.
+        if ad_geometry_reference is not None:
+            raw_solve, state_tangent = _saved_ad_geometry_linearization(
+                geometry_context, (entry,), baseline_delta, geom_cfg, ad_geometry_reference)
+        else:
+            raw_solve = geometry_raw_block_solve_from_param_vector(
+                geometry_context,
+                jnp.asarray([baseline_delta], dtype=jnp.float64),
+                specs,
+                max_iter=geom_cfg.get("vmec_max_iter"),
+                solver_device=solver_device,
+            )
+        params, cfg = raw_solve.implicit_params, raw_solve.implicit_cfg
+        state_star, dof_mask = raw_solve.state, raw_solve.dof_mask
+    else:
+        # Preserve the configured forward-lane primal for older reference cases.
+        params = _implicit_params_with_boundary_deltas(
+            geometry_context, im,
+            jnp.asarray([baseline_delta], dtype=jnp.float64), (entry,),
+            solver_device=solver_device,
         )
-    dof_mask = im._dof_mask(
-        state_star,
-        im.runtime_from_params(params, cfg),
-        cfg,
-    )
-    param_tangent = _param_unit_tangent_like(params0, entry)
-    state_tangent = _manual_implicit_forward_state_tangent(
-        params=params,
-        param_tangent=param_tangent,
-        cfg=cfg,
-        x_star=state_star,
-        dof_mask=dof_mask,
-    )
+        cfg_kwargs = {"mode": "cli", "multigrid": True}
+        if geom_cfg.get("vmec_max_iter") is not None:
+            cfg_kwargs["max_iterations"] = int(geom_cfg["vmec_max_iter"])
+        cfg = im.make_config(geometry_context.indata, **cfg_kwargs)
+        state_star = _solve_state_for_single_param(
+            geometry_context, jnp.asarray(baseline_delta, dtype=jnp.float64),
+            lane=lane, max_iter=geom_cfg.get("vmec_max_iter"),
+            step_size=geom_cfg.get("vmec_step_size"),
+            jacobian_penalty=float(geom_cfg.get("vmec_jacobian_penalty", 1.0e3)),
+            solver_device=solver_device,
+        )
+        if not hasattr(im, "_dof_mask"):
+            raise RuntimeError(
+                "Frozen-linearized transport FD requires VMEX implicit._dof_mask "
+                "to form a raw-block tangent at the forward VMEC state."
+            )
+        dof_mask = im._dof_mask(state_star, im.runtime_from_params(params, cfg), cfg)
+    if ad_geometry_reference is None:
+        param_tangent = _param_unit_tangent_like(params, entry)
+        state_tangent = _manual_implicit_forward_state_tangent(
+            params=params,
+            param_tangent=param_tangent,
+            cfg=cfg,
+            x_star=state_star,
+            dof_mask=dof_mask,
+            vmec_response_mode=geometry_context.vmec_response_mode,
+        )
+    save_gradient_audit("fd_geometry_linearization", parameter_label=str(geometry_parameter),
+        state=state_star, state_tangent=state_tangent, mask=dof_mask, params=params,
+        vmec_response_mode=geometry_context.vmec_response_mode,
+        ad_geometry_reference=None if ad_geometry_reference is None else str(ad_geometry_reference.resolve()))
     coefficient_value = float(entry["baseline_coefficient"]) + float(baseline_delta)
     return {
         "context": geometry_context,
         "state_star": state_star,
         "state_tangent": state_tangent,
+        "raw_block_solve": raw_solve if retain_raw_solve else None,
         "coefficient_value": coefficient_value,
         "n_r": int(geom_cfg.get("n_radial", 51)),
     }
@@ -993,12 +1064,35 @@ def _runtime_for_frozen_linearized_geometry_step(
         bundle["state_star"],
         bundle["state_tangent"],
     )
-    runtime, state = build_runtime_context_for_vmec_state(
-        config,
-        bundle["context"],
-        state,
-        n_r=int(bundle["n_r"]),
-    )
+    precision_context = contextlib.nullcontext()
+    if step_scale and bundle.get("native_precision") == "extended":
+        from unittest.mock import patch
+        from NEOPAX import _geometry_autodiff as geometry_module
+        from _fd_native_precision import NativePrecision
+        if "native_precision_evaluator" not in bundle:
+            if "native_baseline_surfaces" not in bundle:
+                raise ValueError("Extended native FD requires the ordinary zero-step baseline first")
+            bundle["native_precision_evaluator"] = NativePrecision(
+                geometry_module, bundle["state_star"], bundle["state_tangent"])
+            surfaces = bundle["native_baseline_surfaces"]
+            bundle["native_precision_evaluator"].remember(
+                tuple(float(surface.requested_psi_n) for surface in surfaces), surfaces)
+        evaluator = bundle["native_precision_evaluator"]
+        def native_surfaces(context, vmec_state, *, s_values):
+            return evaluator.evaluate(context, step_scale, s_values=s_values)
+        precision_context = patch.object(geometry_module, "_traceable_vmec_surfaces_from_state", native_surfaces)
+    with precision_context:
+        runtime, state = build_runtime_context_for_vmec_state(
+            config,
+            bundle["context"],
+            state,
+            n_r=int(bundle["n_r"]),
+        )
+    if not step_scale and bundle.get("native_precision") == "extended":
+        flux = getattr(getattr(runtime, "models", None), "flux", None)
+        surfaces = getattr(getattr(flux, "neoclassical_model", flux), "scan_surfaces", None)
+        if surfaces is not None:
+            bundle["native_baseline_surfaces"] = surfaces
     if fixed_initial_er is not None:
         state = dataclasses.replace(state, Er=jnp.asarray(fixed_initial_er, dtype=state.Er.dtype))
     return runtime, state
@@ -1238,9 +1332,15 @@ def main() -> None:
         type=str,
         default="default",
         help=(
-            "Benchmark placement. 'default' uses JAX's current default device, "
+            "Benchmark placement. 'default' follows general.device, as in AD; "
             "'auto' leaves placement untouched, and 'cpu'/'gpu' force that backend."
         ),
+    )
+    parser.add_argument(
+        "--vmec-response-mode",
+        choices=("raw_block", "main"),
+        default=None,
+        help="VMEX frozen geometry tangent: existing raw block or main's certified multi-RHS API.",
     )
     parser.add_argument(
         "--geometry-fd-lane",
@@ -1358,7 +1458,81 @@ def main() -> None:
             + ", ".join(INITIAL_ER_ROOT_ONLY_EXPLICIT_OBJECTIVES)
         ),
     )
+    parser.add_argument(
+        "--baseline-only-dir", type=Path,
+        help="Run the original preparation and adaptive baseline, save setup/state/schedule, then stop before objectives or FD endpoints.",
+    )
+    parser.add_argument("--ad-baseline-reference", type=Path,
+        help="Diagnostic: use saved AD initial Er after checking profiles/geometry/tables; require an exact baseline before FD endpoints.")
+    parser.add_argument("--ad-geometry-reference", type=Path,
+        help="Diagnostic: snapshot directory containing one AD compact geometry/tangent pair; reuse its exact VMEC state and parameter tangent without an equilibrium or implicit solve.")
+    parser.add_argument("--geometry-fd-native-precision", choices=("float64", "extended"), default="float64",
+        help="Use independent host extended-precision native VMEC field increments, recentered on the ordinary baseline. Does not use geometry AD or change the FD step.")
+    parser.add_argument("--geometry-input-only-dir", type=Path,
+        help="Capture original geometry/scan inputs without intermediate observers, then stop before NTX, roots or transport.")
+    parser.add_argument("--geometry-input-reference", type=Path,
+        help="With --geometry-input-only-dir, compare against a saved normalization_inputs_*.npz trace.")
+    parser.add_argument("--geometry-input-compiler-ir", action="store_true",
+        help="With --geometry-input-only-dir, capture actual geometry/Boozer boundaries and compilations before NTX, roots or transport.")
+    parser.add_argument("--ntx-scan-audit-dir", type=Path,
+        help="Capture actual baseline NTX scan inputs/results and stop before transport/FD replay.")
+    parser.add_argument("--ntx-scan-audit-reference", type=Path,
+        help="With --ntx-scan-audit-dir, compare surface 6 preparation against this saved NPZ.")
+    parser.add_argument("--ntx-scan-audit-compiler-ir", action="store_true",
+        help="With --ntx-scan-audit-dir, observe actual NTX preparation and scan compilations without another JIT.")
+    parser.add_argument("--ntx-scan-audit-until-reference", action="store_true",
+        help="Continue the scan capture through the original profile constructor and AD baseline-support guard, then stop before transport. Guard failures still propagate.")
+    parser.add_argument("--ntx-scan-audit-continue", action="store_true",
+        help="Save the actual baseline geometry/NTX captures, then complete the original guarded FD benchmark.")
     args = parser.parse_args()
+    if args.geometry_fd_native_precision == "extended" and (
+        args.parameter in PARAMETER_ORDER or args.geometry_fd_lane != "frozen_linearized"
+    ):
+        parser.error("Extended native precision requires a frozen_linearized geometry parameter")
+    if args.ad_geometry_reference is not None and (
+        not args.ad_geometry_reference.is_dir() or args.parameter in PARAMETER_ORDER
+        or args.geometry_fd_lane != "frozen_linearized"
+    ):
+        parser.error("--ad-geometry-reference requires a snapshot directory and a frozen_linearized geometry parameter")
+    if args.ad_baseline_reference is not None and (
+        not args.ad_baseline_reference.is_file() or args.initial_er_root_only_fd
+        or args.geometry_input_only_dir is not None
+        or args.initial_er_root_ad != "jax_selected_root"
+        or args.initial_er_root_fd_root_lane != "frozen_linearized"
+        or args.replay_mode != "accepted" or args.fd_accepted_replay_contract != "reverse_frozen_metadata"
+    ):
+        parser.error("--ad-baseline-reference requires an existing AD snapshot and full-transport accepted reverse_frozen_metadata replay with a frozen_linearized initial root")
+    if args.geometry_input_reference is not None and (args.geometry_input_only_dir is None or not args.geometry_input_reference.is_file()):
+        parser.error("--geometry-input-reference requires --geometry-input-only-dir and an existing reference file")
+    if args.geometry_input_compiler_ir and args.geometry_input_only_dir is None:
+        parser.error("--geometry-input-compiler-ir requires --geometry-input-only-dir")
+    if args.ntx_scan_audit_reference is not None and (args.ntx_scan_audit_dir is None or not args.ntx_scan_audit_reference.is_file()):
+        parser.error("--ntx-scan-audit-reference requires --ntx-scan-audit-dir and an existing NPZ")
+    if args.ntx_scan_audit_compiler_ir and args.ntx_scan_audit_dir is None:
+        parser.error("--ntx-scan-audit-compiler-ir requires --ntx-scan-audit-dir")
+    if args.ntx_scan_audit_until_reference and (args.ntx_scan_audit_dir is None or args.ad_baseline_reference is None):
+        parser.error("--ntx-scan-audit-until-reference requires --ntx-scan-audit-dir and --ad-baseline-reference")
+    if getattr(args, "ntx_scan_audit_continue", False) and (
+        args.ntx_scan_audit_dir is None or args.ad_baseline_reference is None or args.ntx_scan_audit_until_reference
+    ):
+        parser.error("--ntx-scan-audit-continue requires a scan directory and AD reference, without --ntx-scan-audit-until-reference")
+    if args.ntx_scan_audit_dir is not None:
+        if (args.geometry_input_only_dir is not None or args.baseline_only_dir is not None
+            or args.initial_er_root_only_fd):
+            parser.error("--ntx-scan-audit-dir cannot be combined with another early-stop mode")
+        if args.ntx_scan_audit_dir.exists() and any(args.ntx_scan_audit_dir.iterdir()):
+            parser.error("--ntx-scan-audit-dir must be empty")
+    if args.geometry_input_only_dir is not None:
+        if args.baseline_only_dir is not None or args.initial_er_root_only_fd:
+            parser.error("--geometry-input-only-dir cannot be combined with another early-stop option")
+        if args.geometry_input_only_dir.exists() and any(args.geometry_input_only_dir.iterdir()):
+            parser.error("--geometry-input-only-dir must be empty; choose a fresh directory")
+    if args.baseline_only_dir is not None:
+        if args.initial_er_root_only_fd:
+            parser.error("--baseline-only-dir cannot be combined with --initial-Er-root-only-fd")
+        if any((args.baseline_only_dir / name).exists() for name in
+               ("setup.npz", "native.npz", "physical_inputs.npz", "metadata.json")):
+            parser.error("--baseline-only-dir already contains a capture; choose a fresh directory")
     if (
         str(args.fd_accepted_replay_contract).strip().lower()
         == "reverse_frozen_metadata"
@@ -1378,22 +1552,28 @@ def main() -> None:
         ntx_exact_derivative_mode="direct",
         radau_jacobian_reuse_mode=args.radau_jacobian_reuse_mode,
     )
-    if device_arg == "default":
-        default_backend = jax.default_backend()
-        selected_device = jax.local_devices(backend=default_backend)[0]
-        device_context = jax.default_device(selected_device)
-    elif device_arg == "auto":
-        selected_device = None
-        device_context = contextlib.nullcontext()
-    else:
-        selected_device = None
-        device_context = _execution_device_context(config)
+    if args.geometry_fd_native_precision == "extended" and (
+        config.get("neoclassical", {}).get("flux_model") != "ntx_scan_runtime"
+        or config.get("neoclassical", {}).get("ntx_scan_surface_backend", "vmec") not in {"vmec", "vmec_jax"}
+    ):
+        parser.error("Extended native precision requires ntx_scan_runtime with native VMEC surfaces")
+    if args.ntx_scan_audit_dir is not None and config.get("neoclassical", {}).get("flux_model") != "ntx_scan_runtime":
+        parser.error("--ntx-scan-audit-dir requires ntx_scan_runtime")
+    if args.geometry_input_only_dir is not None and (
+        config.get("neoclassical", {}).get("flux_model") != "ntx_scan_runtime"
+        or config.get("geometry", {}).get("backend") not in {"vmec_jax_booz_xform_jax", "vmec_runtime", "vmec_realtime"}
+    ):
+        parser.error("--geometry-input-only-dir requires realtime VMEC geometry and ntx_scan_runtime")
+    if args.vmec_response_mode is not None:
+        config.setdefault("geometry", {})["vmec_response_mode"] = args.vmec_response_mode
+    # Match AD placement: auto leaves JAX's default-device context untouched.
+    device_context = _execution_device_context(config)
     device_context.__enter__()
     atexit.register(lambda: device_context.__exit__(None, None, None))
     print(
         "[autodiff-gate] device placement: "
         f"requested={device_arg} default_backend={jax.default_backend()} "
-        f"selected_device={selected_device}",
+        f"configured={config.get('general', {}).get('device', 'auto')}",
         flush=True,
     )
     profile_cfg = _baseline_profile_cfg(config)
@@ -1402,25 +1582,95 @@ def main() -> None:
     parameter_is_profile = parameter_name in PARAMETER_ORDER
     root_only_fd = bool(args.initial_er_root_only_fd)
     frozen_linearized_bundle = None
-    if parameter_is_profile or geometry_fd_lane != "frozen_linearized":
-        baseline_runtime, baseline_state = build_runtime_context(config)
-    else:
-        baseline_delta = float(config.get("geometry", {}).get("vmec_param_delta", 0.0))
-        frozen_linearized_bundle = _frozen_linearized_vmec_geometry_bundle(
-            config,
-            parameter_name,
-            baseline_delta=baseline_delta,
-        )
-        baseline_runtime, baseline_state = _runtime_for_frozen_linearized_geometry_step(
-            config,
-            frozen_linearized_bundle,
-            step_scale=0.0,
-        )
+    captured = {}
+    input_context = contextlib.nullcontext()
+    geometry_audit = contextlib.nullcontext()
+    if args.geometry_input_only_dir is not None:
+        from NEOPAX import _geometry_autodiff as geometry_module
+        from check_generic_ntx_database_baselines import capture_scan_boundary
+        input_context = capture_scan_boundary(geometry_module, captured)
+        if args.geometry_input_compiler_ir:
+            from check_saved_ntx_point_repeatability import capture_geometry_boundaries
+            geometry_audit = capture_geometry_boundaries(args.geometry_input_only_dir/'geometry', geometry_module)
+    scan_audit = contextlib.nullcontext()
+    if args.ntx_scan_audit_dir is not None:
+        from check_saved_ntx_point_repeatability import capture_production_scans
+        scan_audit = capture_production_scans(args.ntx_scan_audit_dir,
+            reference=args.ntx_scan_audit_reference, compiler_ir=args.ntx_scan_audit_compiler_ir)
+    with input_context, geometry_audit, scan_audit:
+        if parameter_is_profile or geometry_fd_lane != "frozen_linearized":
+            baseline_runtime, baseline_state = build_runtime_context(config)
+        else:
+            baseline_delta = float(config.get("geometry", {}).get("vmec_param_delta", 0.0))
+            frozen_linearized_bundle = _frozen_linearized_vmec_geometry_bundle(
+                config,
+                parameter_name,
+                baseline_delta=baseline_delta,
+                ad_geometry_reference=args.ad_geometry_reference,
+            )
+            frozen_linearized_bundle["native_precision"] = args.geometry_fd_native_precision
+            baseline_runtime, baseline_state = _runtime_for_frozen_linearized_geometry_step(
+                config,
+                frozen_linearized_bundle,
+                step_scale=0.0,
+            )
+    if args.ntx_scan_audit_dir is not None:
+        import os
+        from unittest.mock import patch
+        neo = getattr(baseline_runtime.models.flux, "neoclassical_model", baseline_runtime.models.flux)
+        channels = getattr(neo, "channels", None)
+        with patch.dict(os.environ, NEOPAX_GRADIENT_AUDIT_DIR=str(args.ntx_scan_audit_dir)):
+            snapshot = save_gradient_audit("ntx_live_support",
+                support={"geometry": baseline_runtime.geometry, "database": getattr(neo, "database", None)},
+                scan_inputs={"surfaces": getattr(neo, "scan_surfaces", None),
+                    "channels": channels.as_mapping() if hasattr(channels, "as_mapping") else None})
+        (args.ntx_scan_audit_dir / "config.toml").write_bytes(Path(args.config).read_bytes())
+        if args.ad_baseline_reference is not None:
+            from check_saved_transport_baseline_repeatability import differences
+            prefixes = ("support['geometry'].", "support['database'].")
+            with np.load(args.ad_baseline_reference, allow_pickle=False) as expected, np.load(snapshot, allow_pickle=False) as actual:
+                rows = differences({k:expected[k] for k in expected.files if k.startswith(prefixes)},
+                                   {k:actual[k] for k in actual.files if k.startswith(prefixes)})
+            (args.ntx_scan_audit_dir / "ad_support_comparison.json").write_text(json.dumps(rows, indent=2))
+            print(f"[ntx-live] normalized geometry/database matches archived AD: {not rows}",flush=True)
+            for row in rows:
+                print(f"[ntx-live] {row}",flush=True)
+        from check_saved_transport_baseline_repeatability import PRE_TRANSPORT_CAPTURE
+        if not args.ntx_scan_audit_until_reference and not args.ntx_scan_audit_continue:
+            print(f"[ntx-live] baseline scan capture complete: {args.ntx_scan_audit_dir}; no transport/FD replay",flush=True)
+            return PRE_TRANSPORT_CAPTURE
+    if args.geometry_input_only_dir is not None:
+        import os
+        from unittest.mock import patch
+        from check_generic_ntx_database_baselines import common_input_boundaries, compare, first_changed_stage, saved_arrays
+        args.geometry_input_only_dir.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, NEOPAX_GRADIENT_AUDIT_DIR=str(args.geometry_input_only_dir)):
+            snapshot = save_gradient_audit("normalization_inputs", trace=captured)
+        (args.geometry_input_only_dir / "config.toml").write_bytes(Path(args.config).read_bytes())
+        if args.geometry_input_reference is not None:
+            rows = compare(common_input_boundaries(saved_arrays(args.geometry_input_reference)),
+                common_input_boundaries(saved_arrays(snapshot)), "saved_trace_vs_original_fd")
+            print(f"[geometry-input] first_changed_stage={first_changed_stage(rows)} "
+                  f"first_changed_bit_stage={first_changed_stage(rows, bitwise=True)}", flush=True)
+        print(f"[geometry-input] saved original {parameter_name} inputs; no NTX, root or transport solve", flush=True)
+        from check_saved_transport_baseline_repeatability import PRE_TRANSPORT_CAPTURE
+        return PRE_TRANSPORT_CAPTURE
     profile_values = jnp.asarray(
         [_profile_cfg_scalar_value(profile_cfg, name) for name in PARAMETER_ORDER],
         dtype=jnp.float64,
     )
-    baseline_profile_state = _profile_state_from_values(
+    # Match the constructor used to record the AD evaluator's adaptive baseline.
+    # The root in the outer runtime is only a preliminary initialization.
+    baseline_profile_builder = (
+        initial_state_for_parameter_vector
+        if (
+            not root_only_fd
+            and initial_er_root_ad != "off"
+            and str(config.get("neoclassical", {}).get("flux_model", "")).strip().lower() == "ntx_scan_runtime"
+        )
+        else _profile_state_from_values
+    )
+    baseline_profile_state = baseline_profile_builder(
         profile_values,
         config=config,
         initial_er_root_ad="off" if root_only_fd else initial_er_root_ad,
@@ -1428,6 +1678,30 @@ def main() -> None:
         baseline_state=baseline_state,
         profile_cfg=profile_cfg,
     )
+    ad_baseline_reference = None
+    if args.ad_baseline_reference is not None:
+        from check_saved_transport_baseline_repeatability import ad_reference_initial_er, require_ad_reference_baseline
+
+        with np.load(args.ad_baseline_reference, allow_pickle=False) as saved:
+            ad_baseline_reference = {k: saved[k] for k in saved.files if k in
+                {"initial_y", "final_y", "final_time"} or k.startswith(("support['geometry'].", "support['database']."))}
+        neo = getattr(baseline_runtime.models.flux, "neoclassical_model", baseline_runtime.models.flux)
+        initial_y = np.concatenate([np.asarray(v).reshape(-1)
+            for v in _pack_transport_state_arrays(baseline_profile_state, baseline_runtime.species)])
+        channels = getattr(neo, "channels", None)
+        save_gradient_audit("fd_reference_support", initial_y=initial_y,
+            support={"geometry": baseline_runtime.geometry, "database": getattr(neo, "database", None)},
+            scan_inputs={"surfaces": getattr(neo, "scan_surfaces", None),
+                "channels": channels.as_mapping() if hasattr(channels, "as_mapping") else None})
+        er = ad_reference_initial_er(ad_baseline_reference, geometry=baseline_runtime.geometry,
+            database=getattr(neo, "database", None), initial_y=initial_y, er_size=baseline_profile_state.Er.size)
+        print("[fd-ad-reference] using saved AD initial Er; fresh-root max_abs_difference="
+              f"{np.max(np.abs(np.asarray(baseline_profile_state.Er)-er)):.16e}", flush=True)
+        baseline_profile_state = dataclasses.replace(baseline_profile_state,
+            Er=jnp.asarray(er, dtype=baseline_profile_state.Er.dtype))
+        if args.ntx_scan_audit_until_reference:
+            print("[ntx-live] original baseline-support guard passed; saved actual scan inputs/kernels; no transport/FD replay",flush=True)
+            return PRE_TRANSPORT_CAPTURE
 
     if root_only_fd:
         if initial_er_root_ad == "off":
@@ -1613,7 +1887,7 @@ def main() -> None:
             print(f"  - {label}: value={float(value):.16e}")
         print("[autodiff-gate] initial-Er root-only finite-difference gradients:")
         for label, value in zip(objective_names, gradient_np.tolist()):
-            print(f"  - {label}: fd={float(value):.6e}")
+            print(f"  - {label}: fd={float(value):.16e}")
         print(
             "[autodiff-gate] initial-Er root-only dEr/dr_param profile diagnostic: "
             f"min={er_fd_diagnostics['dEr_fd_min']:.6e} "
@@ -1645,6 +1919,20 @@ def main() -> None:
         accepted_step_limit=args.accepted_step_limit,
         capture_newton_setup=(args.fd_accepted_replay_contract == "reverse_frozen_metadata"),
     )
+    if ad_baseline_reference is not None:
+        boundary = dict(initial_y=baseline_prepared_rollout.initial_carry.y,
+            final_y=baseline_rollout.final_carry.y, final_time=baseline_rollout.final_carry.t)
+        save_gradient_audit("fd_reference_baseline", **boundary)
+        require_ad_reference_baseline(ad_baseline_reference, **boundary)
+    if args.baseline_only_dir is not None:
+        from check_saved_transport_baseline_repeatability import capture_fresh_baseline
+
+        capture_fresh_baseline(args.baseline_only_dir,
+            components=baseline_components, prepared=baseline_prepared_rollout,
+            execution=baseline_execution_context, rollout=baseline_rollout,
+            runtime=baseline_runtime, state=baseline_profile_state, parameter_name=parameter_name)
+        print(f"[fd-baseline] saved original {parameter_name} setup/trajectory in {args.baseline_only_dir}; no FD endpoints", flush=True)
+        return
     baseline_replay_reference = baseline_prepared_rollout
     frozen_trace = _truncate_rollout_trace_by_accepted_steps(
         baseline_rollout.trace,
@@ -1652,6 +1940,13 @@ def main() -> None:
     )
     baseline_objectives = _objective_vector(_baseline_final_state, baseline_runtime)
     baseline_objectives = jax.block_until_ready(baseline_objectives)
+    baseline_neoclassical = getattr(baseline_runtime.models.flux, "neoclassical_model", baseline_runtime.models.flux)
+    save_gradient_audit("fd_baseline", labels=tuple(OBJECTIVE_LABELS), values=baseline_objectives,
+        final_y=baseline_rollout.final_carry.y, final_state=_baseline_final_state,
+        final_time=baseline_rollout.final_carry.t,
+        initial_y=baseline_prepared_rollout.initial_carry.y, initial_state=baseline_profile_state,
+        fixed_inputs={"species": baseline_runtime.species, "energy_grid": baseline_runtime.energy_grid},
+        support={"geometry": baseline_runtime.geometry, "database": getattr(baseline_neoclassical, "database", None)})
     if args.diagnose_bootstrap_correction or args.diagnose_bootstrap_correction_only:
         print("[autodiff-gate] progress: diagnosing baseline bootstrap correction", flush=True)
         _print_bootstrap_correction_diagnostics(_baseline_final_state, baseline_runtime)
@@ -2059,6 +2354,9 @@ def main() -> None:
     report = {
         "mode": "transport_realtime_geometry_forward_fd",
         "config_path": str(Path(args.config)),
+        "ad_baseline_reference": None if args.ad_baseline_reference is None else str(args.ad_baseline_reference.resolve()),
+        "ad_geometry_reference": None if args.ad_geometry_reference is None else str(args.ad_geometry_reference.resolve()),
+        "geometry_fd_native_precision": args.geometry_fd_native_precision,
         "parameter_name": parameter_name,
         "parameter_kind": parameter_kind,
         "baseline_value": float(baseline_value),
@@ -2078,11 +2376,15 @@ def main() -> None:
         else str(args.radau_jacobian_reuse_mode),
         "geometry_backend": str(config.get("geometry", {}).get("backend")),
         "vmec_lane": str(config.get("geometry", {}).get("vmec_lane", "forward")),
+        "vmec_response_mode": config.get("geometry", {}).get("vmec_response_mode", "raw_block"),
+        "database_interpolation_mode": config.get("neoclassical", {}).get("interpolation_mode", "generic"),
         "ntx_exact_surface_backend": str(
             config.get("neoclassical", {}).get("ntx_exact_surface_backend", "booz")
         ),
         "objective_labels": list(OBJECTIVE_LABELS),
         "objective_values": baseline_np.tolist(),
+        "objective_minus": np.asarray(jax.device_get(minus_objectives), dtype=float).tolist(),
+        "objective_plus": np.asarray(jax.device_get(plus_objectives), dtype=float).tolist(),
         "gradient_fd": gradient_np.tolist(),
         "fixed_final_state_objective_geometry_fd": None
         if fixed_final_state_geometry_fd_np is None
@@ -2141,7 +2443,7 @@ def main() -> None:
         print(f"  - {label}: value={float(value):.16e}")
     print("[autodiff-gate] objective finite-difference gradients:")
     for label, value in zip(OBJECTIVE_LABELS, gradient_np.tolist()):
-        print(f"  - {label}: fd={float(value):.6e}")
+        print(f"  - {label}: fd={float(value):.16e}")
     if fixed_final_state_geometry_fd_np is not None:
         print("[autodiff-gate] fixed-final-state explicit geometry finite-difference gradients:")
         for label, value in zip(OBJECTIVE_LABELS, fixed_final_state_geometry_fd_np.tolist()):
@@ -2178,4 +2480,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from check_saved_transport_baseline_repeatability import run_benchmark
+    run_benchmark(main)
