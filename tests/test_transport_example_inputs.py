@@ -21,3 +21,15 @@ def test_transport_database_matches_axes(case):
         assert db["Er"].shape[0] == nr
         for coefficient in ("D11", "D13", "D31", "D33"):
             assert db[coefficient].shape == (nr, nv, db["Er"].shape[1])
+
+
+DECK_DIR = ROOT / "examples" / "Solve_Transport_Equations"
+
+
+@pytest.mark.parametrize("deck", sorted(DECK_DIR.glob("*.toml")), ids=lambda p: p.name)
+def test_transport_input_paths(deck):
+    config = toml.load(str(deck))
+    for section in ("geometry", "neoclassical"):
+        for key, value in config[section].items():
+            if key.endswith("_file"):
+                assert (ROOT / value).is_file(), (section, key, value)

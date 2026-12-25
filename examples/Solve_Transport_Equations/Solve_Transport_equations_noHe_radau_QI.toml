@@ -9,7 +9,7 @@ mode = "transport"
 
 [geometry]
 vmec_file = "./examples/inputs/wout_QI_nfp2_initial_hires.nc"
-boozer_file = "./examples/inputs/boozermn_wout_QI_nfp2_initial_hires.nc"
+boozer_file = "./examples/inputs/boozmn_wout_QI_nfp2_initial_hires.nc"
 n_radial = 51
 
 [neoclassical]
