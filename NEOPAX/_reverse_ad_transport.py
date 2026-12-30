@@ -2567,6 +2567,9 @@ def _theta_segment_reduced_cotangent_bwd_batched_with_support_call(
                         lagged_response_reused = jnp.asarray(False)
                         lagged_reference_y = attempt_context.lagged_reference_y
                     else:
+                        lagged_response_reuse_mode = str(getattr(solver, "lagged_response_reuse_mode", "retry_only")).strip().lower()
+                        lagged_response_reuse_rtol = jnp.asarray(getattr(solver, "lagged_response_reuse_rtol", 5.0e-2), dtype=dtype)
+                        lagged_response_reuse_atol = jnp.asarray(getattr(solver, "lagged_response_reuse_atol", 1.0e-8), dtype=dtype)
                         lagged_response, lagged_reference_y, lagged_response_reused = _theta_prepare_lagged_response(
                             carry_for_step,
                             use_transport_lagged_response=use_transport_lagged_response,

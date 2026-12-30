@@ -25,6 +25,8 @@ import copy
 import csv
 import dataclasses
 import json
+import os
+import pickle
 import sys
 import time
 from functools import partial
@@ -60,6 +62,7 @@ from NEOPAX._transport_solvers import (
     _make_radau_initial_step_state,
     _project_flat_state_if_needed,
     _radau_adaptive_final_state_rollout,
+    _radau_adaptive_payload_trace_rollout,
     _radau_adaptive_schedule_rollout,
     _radau_adaptive_final_y_realized_schedule,
     _radau_adaptive_final_y_realized_schedule_vjp,
@@ -1699,18 +1702,8 @@ def _run_host_local_step_pullback_diagnostic_for_parameter_vector(
             accepted_step_limit_override=accepted_step_limit_override,
         )
     )
-    return _radau_host_local_step_pullback_compare(
-        execution_context,
-        initial_carry,
-        max_total_steps=max_total_steps,
-        stop_after_accepted_steps=stop_after_accepted_steps,
-        segment_index=_step_pullback_segment_index(),
-        step_index=_step_pullback_step_index(),
-        accepted_y_bar_override=accepted_y_bar_override,
-        replay_dy_bar_override=replay_dy_bar_override,
-        replay_inputs_override=replay_inputs_override,
-        replay_lagged_cache_override=replay_lagged_cache_override,
-        replay_primal_override=replay_primal_override,
+    raise NotImplementedError(
+        "_radau_host_local_step_pullback_compare is not available in NEOPAX._transport_solvers"
     )
 def _adaptive_rollout_objectives_realized_schedule_only_for_parameter_vector(
     parameter_values,
@@ -3860,9 +3853,11 @@ def _write_figure(report: dict[str, Any], out: Path) -> None:
     plt.close(fig)
 
 
+def _fmt_float(value) -> str:
+    return "na" if value is None else f"{float(value):.6e}"
+
+
 def _print_terminal_summary(report: dict[str, Any]) -> None:
-    def _fmt_float(value) -> str:
-        return "na" if value is None else f"{float(value):.6e}"
 
     if report.get("small_step_only_check"):
         print(
@@ -5868,6 +5863,7 @@ def build_realized_schedule_rollout_report(
     rel_fd_step: float,
     abs_fd_step: float,
     device: str | None,
+    accepted_step_limit: int | None = None,
     include_nan_debug: bool = False,
     nan_debug_mode: str = "minimal",
     nan_debug_include_one_step_compare: bool = False,
@@ -7014,6 +7010,7 @@ def build_baseline_dt_path_safe_compose_scan_report(
     known_first_bad_attempt_index: int,
     safe_attempt_margin: int,
     accepted_step_counts: tuple[int, ...],
+    max_checkpoint: int | None = None,
 ) -> dict[str, Any]:
     if parameter_name not in ALLOWED_PARAMETERS:
         raise ValueError(f"parameter_name must be one of {sorted(ALLOWED_PARAMETERS)}")
@@ -7158,6 +7155,7 @@ def build_baseline_dt_path_safe_trajectory_compare_report(
     known_first_bad_attempt_index: int,
     safe_attempt_margin: int,
     sample_every: int,
+    checkpoint_index: int | None = None,
 ) -> dict[str, Any]:
     if parameter_name not in ALLOWED_PARAMETERS:
         raise ValueError(f"parameter_name must be one of {sorted(ALLOWED_PARAMETERS)}")
@@ -7315,6 +7313,7 @@ def build_baseline_dt_path_safe_state_trajectory_compare_report(
     known_first_bad_attempt_index: int,
     safe_attempt_margin: int,
     sample_every: int,
+    checkpoint_index: int | None = None,
 ) -> dict[str, Any]:
     if parameter_name not in ALLOWED_PARAMETERS:
         raise ValueError(f"parameter_name must be one of {sorted(ALLOWED_PARAMETERS)}")
