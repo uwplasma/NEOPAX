@@ -37,6 +37,7 @@ from NEOPAX._transport_solvers import (  # noqa: E402
     _RadauAcceptedStepAttemptContext,
     _radau_adaptive_final_state_rollout,
     _radau_adaptive_schedule_rollout,
+    _radau_adaptive_payload_trace_rollout,
     _radau_adaptive_final_y_realized_schedule,
     _radau_adaptive_final_y_realized_schedule_exact_jvp,
     _radau_adaptive_final_y_realized_schedule_step_fused,
